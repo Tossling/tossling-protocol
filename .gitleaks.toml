@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Crypto test vectors, copied from tossling-server"
+paths = ['''kotlin/src/(test|jvmTest)/resources/vectors\.json''']
