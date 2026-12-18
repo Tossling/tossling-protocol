@@ -1,7 +1,7 @@
 # tossling-protocol
 
 What the Tossling apps send to each other: rooms, invites, messages and end-to-end encryption, as a Kotlin Multiplatform
-module. [tossling-mobile](https://github.com/Tossling/tossling-mobile) (Android and iOS) and
+module. the Android and iOS apps ([builds](https://github.com/Tossling/tossling-mobile-releases)) and
 [tossling-desktop](https://github.com/Tossling/tossling-desktop) (Windows and Linux) build it from a git submodule, so
 neither app depends on the other.
 
