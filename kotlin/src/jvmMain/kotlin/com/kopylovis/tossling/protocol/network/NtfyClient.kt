@@ -3,6 +3,7 @@ package com.kopylovis.tossling.protocol.network
 import com.kopylovis.tossling.protocol.AttachmentTooLarge
 import com.kopylovis.tossling.protocol.Endpoint
 import com.kopylovis.tossling.protocol.SyncJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -13,9 +14,12 @@ import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class NtfyException(val code: Int, message: String, val isHeld: Boolean = false) : Exception(message)
 
@@ -71,9 +75,7 @@ class NtfyClient(val gate: RefusalGate = RefusalGate(now = System::currentTimeMi
     }
 
     suspend fun downloadTo(endpoint: Endpoint, url: String, read: (InputStream) -> Unit) = withContext(Dispatchers.IO) {
-        val own = endpoint.takeIf { isSameOrigin(server = it.server, url = url) }
-        val connection = openAttachment(endpoint = endpoint, own = own, url = url)
-        connection.readTimeout = STREAM_TIMEOUT_MS
+        val (connection, own) = openAttachment(endpoint = endpoint, url = url, timeout = STREAM_TIMEOUT_MS)
         try {
             connection.ensureOk(endpoint = own)
             connection.inputStream.buffered(STREAM_BUFFER).use(read)
@@ -91,26 +93,49 @@ class NtfyClient(val gate: RefusalGate = RefusalGate(now = System::currentTimeMi
         lines.filter { it.isNotBlank() }.map { SyncJson.decodeFromString(NtfyEvent.serializer(), it) }
     }
 
-    /** Reads the whole attachment into memory, at most [maxBytes] of it: a bigger one throws [AttachmentTooLarge]. */
-    suspend fun download(endpoint: Endpoint, url: String, maxBytes: Long = Long.MAX_VALUE): ByteArray = withContext(Dispatchers.IO) {
-        val own = endpoint.takeIf { isSameOrigin(server = it.server, url = url) }
-        val connection = openAttachment(endpoint = endpoint, own = own, url = url)
-        connection.readTimeout = DOWNLOAD_TIMEOUT_MS
+    /**
+     * Reads the whole attachment into memory, at most [maxBytes] of it: a bigger one throws [AttachmentTooLarge].
+     * [maxMs] is for the whole way, redirects included: a server that sends a byte now and then never runs into a read
+     * timeout. After that it throws [SocketTimeoutException].
+     */
+    suspend fun download(endpoint: Endpoint, url: String, maxBytes: Long = Long.MAX_VALUE, maxMs: Long = Long.MAX_VALUE): ByteArray = coroutineScope {
+        val current = AtomicReference<HttpURLConnection>()
+        val isLate = AtomicBoolean()
+        // Disconnecting makes a blocked read throw. It does nothing to a connection that is not open yet, hence again and again.
+        val closer = launch(Dispatchers.IO) {
+            delay(maxMs)
+            isLate.set(true)
+            while (true) {
+                current.get()?.disconnect()
+                delay(CLOSE_AGAIN_MS)
+            }
+        }
         try {
-            connection.ensureOk(endpoint = own)
-            if (connection.contentLengthLong > maxBytes) throw AttachmentTooLarge(limit = maxBytes)
-            connection.inputStream.use { input -> readAtMost(input = input, maxBytes = maxBytes) }
+            withContext(Dispatchers.IO) {
+                val (connection, own) = openAttachment(endpoint = endpoint, url = url, timeout = DOWNLOAD_TIMEOUT_MS.toLong().coerceAtMost(maxMs).toInt(), onOpen = current::set)
+                try {
+                    connection.ensureOk(endpoint = own)
+                    if (connection.contentLengthLong > maxBytes) throw AttachmentTooLarge(limit = maxBytes)
+                    connection.inputStream.use { input -> readAtMost(input = input, maxBytes = maxBytes, isLate = isLate::get) }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+        } catch (error: Exception) {
+            throw if (isLate.get() && error !is CancellationException) SocketTimeoutException("no whole file in $maxMs ms") else error
         } finally {
-            connection.disconnect()
+            closer.cancel()
         }
     }
 
-    private fun readAtMost(input: InputStream, maxBytes: Long): ByteArray {
+    // The JDK lets nobody close a stream while it is being read, so between two reads the time is checked here as well.
+    private fun readAtMost(input: InputStream, maxBytes: Long, isLate: () -> Boolean): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         val buffer = ByteArray(64 * 1024)
         var total = 0L
         while (true) {
             val read = input.read(buffer)
+            if (isLate()) throw SocketTimeoutException()
             if (read < 0) return out.toByteArray()
             total += read
             if (total > maxBytes) throw AttachmentTooLarge(limit = maxBytes)
@@ -329,8 +354,27 @@ class NtfyClient(val gate: RefusalGate = RefusalGate(now = System::currentTimeMi
 
     // An attachment URL comes with the event, outside the envelope, so anyone who can publish to the topic picks it.
     // Only the room's own server gets the token and counts for its refusal gate; ntfy serves files without one.
-    private fun openAttachment(endpoint: Endpoint, own: Endpoint?, url: String): HttpURLConnection =
-        if (own != null) open(endpoint = own, url = url) else open(endpoint = Endpoint(server = endpoint.server), url = url, isGated = false)
+    // Redirects are followed by hand: every address on the way is judged on its own, whatever the platform does.
+    private fun openAttachment(endpoint: Endpoint, url: String, timeout: Int, onOpen: (HttpURLConnection) -> Unit = {}): Pair<HttpURLConnection, Endpoint?> {
+        var target = url
+        var redirects = 0
+        while (true) {
+            val own = endpoint.takeIf { isSameOrigin(server = it.server, url = target) }
+            val connection = if (own != null) open(endpoint = own, url = target) else open(endpoint = Endpoint(server = endpoint.server), url = target, isGated = false)
+            connection.readTimeout = timeout
+            connection.instanceFollowRedirects = false
+            onOpen(connection)
+            target = connection.redirect()?.takeIf { redirects++ < MAX_REDIRECTS } ?: return connection to own
+            connection.disconnect()
+        }
+    }
+
+    /** Where the answer sends to, or null when it is not a redirect or leads from https to an open address. */
+    private fun HttpURLConnection.redirect(): String? {
+        if (responseCode !in REDIRECTS) return null
+        val next = getHeaderField("Location")?.let { runCatching { URL(url, it) }.getOrNull() } ?: return null
+        return next.takeIf { it.protocol == "https" || it.protocol == url.protocol }?.toString()
+    }
 
     private fun heldBack(refusal: Refusal): NtfyException {
         val code = when (refusal.kind) {
@@ -364,11 +408,14 @@ class NtfyClient(val gate: RefusalGate = RefusalGate(now = System::currentTimeMi
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 60_000
         private const val DOWNLOAD_TIMEOUT_MS = 120_000
+        private const val CLOSE_AGAIN_MS = 1_000L
         private const val STREAM_TIMEOUT_MS = 300_000
         private const val LIVE_TIMEOUT_MS = 90_000
         private const val ANSWER_TIMEOUT_MS = 15_000L
         private val API_PREFIXES = listOf("/v1/tossling", "/v1/tossy")
         private const val STREAM_BUFFER = 1 shl 16
+        private const val MAX_REDIRECTS = 5
+        private val REDIRECTS = setOf(301, 302, 303, 307, 308)
         private const val HTTP_TOO_MANY_REQUESTS = 429
     }
 }

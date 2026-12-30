@@ -13,6 +13,9 @@ object AttachmentLimits {
     /** An old-style file sealed as one piece (no `x`). */
     const val WHOLE_FILE: Long = 64L * 1024 * 1024
 
+    /** The picture of a project notification: a snapshot or a chart, not a photo archive. */
+    const val ALERT_IMAGE: Long = 10L * 1024 * 1024
+
     /** What a notification preview downloads: a few lines of text, an image the notification extension can hold. */
     const val PREVIEW_TEXT: Long = 64L * 1024
     const val PREVIEW_IMAGE: Long = 4L * 1024 * 1024

@@ -25,6 +25,8 @@ data class NtfyAttachment(
     val url: String = "",
     val type: String? = null,
     val size: Long? = null,
+    val name: String? = null,
+    val expires: Long? = null,
 )
 
 @Serializable
