@@ -49,6 +49,10 @@ data class Alert(
     val time: Long,
     val isRead: Boolean = false,
     val icon: String? = null,
+    /** The picture that still has to be downloaded; null when there is none, it is here already or it is gone. */
+    val image: AlertImage? = null,
+    /** Where the device keeps the downloaded picture. */
+    val imageFile: String = "",
 ) {
     fun titleFor(project: String): String {
         val parts = title.split(" · ").map { it.trim() }.filter { it.isNotEmpty() }
@@ -95,6 +99,7 @@ fun alertOf(event: NtfyEvent): Alert? {
         isMarkdown = event.contentType == "text/markdown",
         time = event.time,
         icon = event.icon?.takeIf { it.isNotBlank() },
+        image = alertImageOf(event = event),
     )
 }
 
